@@ -280,26 +280,22 @@ def _pallas_prepare_args(
     _output_indices: list[int],
     _inplace_indices: list[int] | None = None,
 ) -> tuple[
-    set[int],
     list[int],
     list[int],
     dict[int, object],
     int,
     dict[int, int],
-    list[object],
     set[int],
     tuple[object, ...],
 ]:
     """Extract and organize tensor/non-tensor args for Pallas launchers.
 
     Returns a tuple of:
-    - output_set: set of output arg positions
     - tensor_arg_indices: positions of tensor args passed as pallas_call inputs
     - all_tensor_arg_indices: positions of ALL tensor args (for block spec indexing)
     - non_tensor_args: mapping of non-tensor arg positions to values
     - n_tensor_inputs: count of tensor inputs (excl. output-only)
     - arg_to_tensor_pos: mapping from original position to tensor-only position
-    - outputs: list of output tensors
     - inplace_positions: positions that are both input and output
     - out_shapes: JAX placeholders for output shapes
     """
@@ -321,18 +317,18 @@ def _pallas_prepare_args(
     }
     n_tensor_inputs = len(tensor_arg_indices)
     arg_to_tensor_pos = {orig: tpos for tpos, orig in enumerate(tensor_arg_indices)}
-    outputs = [args[i] for i in _output_indices]
     inplace_positions = output_set & set(tensor_arg_indices)
-    out_shapes = tuple(jax_placeholder(out) for out in outputs)  # type: ignore[arg-type]
+    out_shapes = tuple(
+        jax_placeholder(args[i])
+        for i in _output_indices  # type: ignore[arg-type]
+    )
 
     return (
-        output_set,
         tensor_arg_indices,
         all_tensor_arg_indices,
         non_tensor_args,
         n_tensor_inputs,
         arg_to_tensor_pos,
-        outputs,
         inplace_positions,
         out_shapes,
     )
@@ -419,6 +415,32 @@ def _pallas_build_callable(
     return jax_callable
 
 
+def _pallas_invoke_and_copy_back(
+    jax_callable: object,
+    args: tuple[object, ...],
+    tensor_arg_indices: list[int],
+    arg_to_tensor_pos: dict[int, int],
+    _output_indices: list[int],
+) -> None:
+    """Run the JaxCallable and copy output-only results back.
+
+    Output-only tensors (those not in ``arg_to_tensor_pos``) are not passed
+    as pallas_call inputs, so the JaxCallable returns them.  Copy those
+    results back into the original output tensors.
+    """
+    input_tensors = [
+        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
+    ]
+    results = jax_callable(*input_tensors)  # type: ignore[operator]
+    if results is not None:
+        if not isinstance(results, (tuple, list)):
+            results = (results,)
+        for out_idx, orig_pos in enumerate(_output_indices):
+            if orig_pos not in arg_to_tensor_pos:
+                out_tensor = cast("torch.Tensor", args[orig_pos])
+                out_tensor.copy_(results[out_idx])
+
+
 def default_pallas_launcher(
     pallas_kernel: object,
     grid: tuple[int, ...],
@@ -447,13 +469,11 @@ def default_pallas_launcher(
         import jax.numpy as jnp
 
         (
-            output_set,
             tensor_arg_indices,
             all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
-            outputs,
             inplace_positions,
             out_shapes,
         ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
@@ -512,18 +532,9 @@ def default_pallas_launcher(
             cache_attr="_pallas_cache",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
-    results = jax_callable(*input_tensors)  # type: ignore[operator]
-    # Copy output-only results back to their tensors
-    if results is not None:
-        if not isinstance(results, (tuple, list)):
-            results = (results,)
-        for out_idx, orig_pos in enumerate(_output_indices):
-            if orig_pos not in arg_to_tensor_pos:
-                out_tensor = cast("torch.Tensor", args[orig_pos])
-                out_tensor.copy_(results[out_idx])
+    _pallas_invoke_and_copy_back(
+        jax_callable, args, tensor_arg_indices, arg_to_tensor_pos, _output_indices
+    )
 
 
 def default_pallas_pipeline_launcher(
@@ -557,13 +568,11 @@ def default_pallas_pipeline_launcher(
         import jax.numpy as jnp
 
         (
-            output_set,
             tensor_arg_indices,
             all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
-            outputs,
             inplace_positions,
             out_shapes,
         ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
@@ -649,17 +658,9 @@ def default_pallas_pipeline_launcher(
             trace_key_suffix="_pipeline",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
-    results = jax_callable(*input_tensors)  # type: ignore[operator]
-    if results is not None:
-        if not isinstance(results, (tuple, list)):
-            results = (results,)
-        for out_idx, orig_pos in enumerate(_output_indices):
-            if orig_pos not in arg_to_tensor_pos:
-                out_tensor = cast("torch.Tensor", args[orig_pos])
-                out_tensor.copy_(results[out_idx])
+    _pallas_invoke_and_copy_back(
+        jax_callable, args, tensor_arg_indices, arg_to_tensor_pos, _output_indices
+    )
 
 
 def default_pallas_fori_launcher(
@@ -694,13 +695,11 @@ def default_pallas_fori_launcher(
         import jax.numpy as jnp
 
         (
-            output_set,
             tensor_arg_indices,
             all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
-            outputs,
             inplace_positions,
             out_shapes,
         ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
@@ -782,17 +781,9 @@ def default_pallas_fori_launcher(
             trace_key_suffix="_fori",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
-    results = jax_callable(*input_tensors)  # type: ignore[operator]
-    if results is not None:
-        if not isinstance(results, (tuple, list)):
-            results = (results,)
-        for out_idx, orig_pos in enumerate(_output_indices):
-            if orig_pos not in arg_to_tensor_pos:
-                out_tensor = cast("torch.Tensor", args[orig_pos])
-                out_tensor.copy_(results[out_idx])
+    _pallas_invoke_and_copy_back(
+        jax_callable, args, tensor_arg_indices, arg_to_tensor_pos, _output_indices
+    )
 
 
 def _torch_dtype_to_cutlass(dtype: torch.dtype) -> object:

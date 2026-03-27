@@ -331,17 +331,10 @@ class TestPallas(TestCase):
         This saves VMEM by excluding tensors that are only written (never read)
         from the pallas_call input list, halving their VMEM footprint.
         """
-
-        @helion.kernel(backend="pallas", static_shapes=True)
-        def exp_kernel(x: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size()):
-                out[tile] = torch.exp(x[tile])
-            return out
-
         x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
-        code, result = code_and_output(exp_kernel, (x,), block_sizes=[1024])
-        torch.testing.assert_close(result, torch.exp(x))
+        code, result = code_and_output(pallas_relu, (x,), block_sizes=[1024])
+        torch.testing.assert_close(result, torch.relu(x))
+        self.assertIn("_inplace_indices=[]", code)
 
 
 if __name__ == "__main__":
