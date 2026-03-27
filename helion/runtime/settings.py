@@ -29,6 +29,7 @@ from .ref_mode import RefMode
 if TYPE_CHECKING:
     from ..autotuner.base_search import BaseAutotuner
     from ..autotuner.pattern_search import InitialPopulationStrategy
+    from .config import Config
     from .kernel import BoundKernel
 
     _T = TypeVar("_T")
@@ -498,6 +499,7 @@ class _Settings:
         )
     )
     autotune_initial_population_strategy: InitialPopulation | None = None
+    config_filter: Callable[[Config], bool] | None = None
 
 
 class Settings(_Settings):
@@ -638,6 +640,13 @@ class Settings(_Settings):
             "Valid values: 'from_random', 'from_default', 'from_best_available'. "
             "When set, takes precedence over the HELION_AUTOTUNER_INITIAL_POPULATION env var "
             "and the effort profile default."
+        ),
+        "config_filter": (
+            "Optional callable ``(config: Config) -> bool`` that the autotuner calls on every "
+            "candidate config before compiling or benchmarking it.  Configs for which the "
+            "callable returns False are skipped entirely (no compilation, no benchmarking). "
+            "Also filters the explicit ``configs=[...]`` list when one is provided. "
+            "Pass as @helion.kernel(..., config_filter=my_filter_fn)."
         ),
     }
 
