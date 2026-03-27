@@ -325,6 +325,24 @@ class TestPallas(TestCase):
         self.assertNotIn("pltpu.emit_pipeline", code)
         torch.testing.assert_close(result, args[0] + args[1])
 
+    def test_exp_output_only(self) -> None:
+        """Output-only tensors should not be passed as pallas_call inputs.
+
+        This saves VMEM by excluding tensors that are only written (never read)
+        from the pallas_call input list, halving their VMEM footprint.
+        """
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def exp_kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = torch.exp(x[tile])
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(exp_kernel, (x,), block_sizes=[1024])
+        torch.testing.assert_close(result, torch.exp(x))
+
 
 if __name__ == "__main__":
     unittest.main()

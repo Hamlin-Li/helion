@@ -1337,32 +1337,92 @@ class PallasBackend(Backend):
         # Determine which arg positions are outputs.  A tensor is an output if:
         #   1. It was created inside the function body (not in input_sources), OR
         #   2. It is a function parameter that is mutated in-place (e.g. x[tile] += ...)
+        import ast as _ast
+
         from .ast_read_writes import ReadWrites
+
+        def _is_empty_call(node: _ast.expr) -> bool:
+            """Check if an AST node is a call to torch.empty or torch.empty_like."""
+            if not isinstance(node, _ast.Call) or not isinstance(
+                node.func, _ast.Attribute
+            ):
+                return False
+            return node.func.attr in ("empty", "empty_like")
+
+        def _empty_allocated_vars(body: list[_ast.stmt]) -> set[str]:
+            """Return names of variables allocated with torch.empty/empty_like."""
+            result: set[str] = set()
+            for stmt in body:
+                if (
+                    isinstance(stmt, _ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], _ast.Name)
+                    and _is_empty_call(stmt.value)
+                ):
+                    result.add(stmt.targets[0].id)
+            return result
+
         from .compile_environment import CompileEnvironment
         from .device_function import TensorArg
         from .host_function import HostFunction
 
         output_indices: list[int] = []
+        # Indices of output tensors that must also be pallas_call inputs
+        # (inplace-mutated params or body-created tensors that the kernel reads).
+        # Output-only tensors (created inside the body but never read by the
+        # kernel) are excluded from pallas_call inputs to save VMEM.
+        needs_input_indices: list[int] = []
         if sorted_args is not None:
             env = CompileEnvironment.current()
             host_fn = HostFunction.current()
-            mutated_params = set(ReadWrites.from_list(host_fn.body).inplace_writes) & {
-                a.arg for a in host_fn.args.args
-            }
+            rw = ReadWrites.from_list(host_fn.body)
+            mutated_params = set(rw.inplace_writes) & {a.arg for a in host_fn.args.args}
+            # Collect reads from for-loop bodies only (kernel code), excluding
+            # host-level reads like ``return out``.
+            # Note: Python AST counts ``out[tile] = val`` as a Load of ``out``
+            # (the object must be loaded to index into it), but from Pallas's
+            # perspective this is a pure write — the tensor data is not read.
+            # Subtract such "false reads" by checking inplace_writes counts.
+            #
+            # Only tensors allocated with torch.empty/empty_like can be
+            # output-only — their initial values are undefined, so it's safe
+            # to skip passing them as pallas_call inputs.  Tensors allocated
+            # with torch.zeros_like, torch.full, etc. have meaningful initial
+            # values that must be preserved via input_output_aliases (donation).
+            empty_vars = _empty_allocated_vars(host_fn.body)
+            kernel_reads: set[str] = set()
+            for stmt in host_fn.body:
+                if isinstance(stmt, _ast.For):
+                    body_rw = ReadWrites.from_list(stmt.body)
+                    for name, read_count in body_rw.reads.items():
+                        iw_count = body_rw.inplace_writes.get(name, 0)
+                        if read_count > iw_count or name not in empty_vars:
+                            kernel_reads.add(name)
             for i, arg in enumerate(sorted_args):
                 if not isinstance(arg, TensorArg):
                     continue
                 if arg.fake_value not in env.input_sources:
                     # Tensor created inside the function body (output)
                     output_indices.append(i)
+                    if arg.host_str() in kernel_reads:
+                        # Also read by the kernel (e.g. broadcast result)
+                        needs_input_indices.append(i)
                 elif arg.host_str() in mutated_params:
                     # Input tensor mutated in-place
                     output_indices.append(i)
+                    needs_input_indices.append(i)
 
-        launcher_args = [*args, f"_output_indices={output_indices}"]
+        launcher_args = [*args]
 
         if has_rng_ops:
-            launcher_args.insert(-1, "_rng_seed_buffer")
+            launcher_args.append("_rng_seed_buffer")
+
+        launcher_args.extend(
+            [
+                f"_output_indices={output_indices}",
+                f"_inplace_indices={needs_input_indices}",
+            ]
+        )
 
         block_spec_info = self._compute_block_spec_info(sorted_args, config)
         if block_spec_info is not None:

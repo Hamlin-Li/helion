@@ -234,26 +234,41 @@ def _pallas_build_block_specs(
     tensor_arg_indices: list[int],
     output_indices: list[int],
     block_spec_info: _BlockSpecInfo | None = None,
+    all_tensor_arg_indices: list[int] | None = None,
 ) -> tuple[list[object] | None, object | None]:
-    """Build ``in_specs`` and ``out_specs`` for ``pl.pallas_call``."""
+    """Build ``in_specs`` and ``out_specs`` for ``pl.pallas_call``.
+
+    ``block_spec_info`` is indexed by position among *all* tensor args.
+    ``all_tensor_arg_indices`` provides that mapping when output-only tensors
+    have been excluded from ``tensor_arg_indices``.
+    """
     if block_spec_info is None or len(grid) == 0:
         return None, None
 
+    if all_tensor_arg_indices is None:
+        all_tensor_arg_indices = tensor_arg_indices
+    all_arg_to_tensor_pos = {
+        orig: tpos for tpos, orig in enumerate(all_tensor_arg_indices)
+    }
+
     in_specs = []
-    for tensor_pos, idx in enumerate(tensor_arg_indices):
+    for idx in tensor_arg_indices:
         t = args[idx]
         assert isinstance(t, torch.Tensor)
         in_specs.append(
-            _pallas_make_block_spec(pl, jnp, t, block_spec_info[tensor_pos])
+            _pallas_make_block_spec(
+                pl, jnp, t, block_spec_info[all_arg_to_tensor_pos[idx]]
+            )
         )
 
-    arg_to_tensor_pos = {orig: tpos for tpos, orig in enumerate(tensor_arg_indices)}
     out_specs_list = []
     for idx in output_indices:
         t = args[idx]
         assert isinstance(t, torch.Tensor)
         out_specs_list.append(
-            _pallas_make_block_spec(pl, jnp, t, block_spec_info[arg_to_tensor_pos[idx]])
+            _pallas_make_block_spec(
+                pl, jnp, t, block_spec_info[all_arg_to_tensor_pos[idx]]
+            )
         )
 
     out_specs = out_specs_list if len(out_specs_list) > 1 else out_specs_list[0]
@@ -263,8 +278,10 @@ def _pallas_build_block_specs(
 def _pallas_prepare_args(
     args: tuple[object, ...],
     _output_indices: list[int],
+    _inplace_indices: list[int] | None = None,
 ) -> tuple[
     set[int],
+    list[int],
     list[int],
     dict[int, object],
     int,
@@ -277,9 +294,10 @@ def _pallas_prepare_args(
 
     Returns a tuple of:
     - output_set: set of output arg positions
-    - tensor_arg_indices: positions of tensor args
+    - tensor_arg_indices: positions of tensor args passed as pallas_call inputs
+    - all_tensor_arg_indices: positions of ALL tensor args (for block spec indexing)
     - non_tensor_args: mapping of non-tensor arg positions to values
-    - n_tensor_inputs: count of tensor args
+    - n_tensor_inputs: count of tensor inputs (excl. output-only)
     - arg_to_tensor_pos: mapping from original position to tensor-only position
     - outputs: list of output tensors
     - inplace_positions: positions that are both input and output
@@ -290,9 +308,14 @@ def _pallas_prepare_args(
     )
 
     output_set = set(_output_indices)
-    tensor_arg_indices = [
+    inplace_set = set(_inplace_indices) if _inplace_indices is not None else output_set
+    output_only = output_set - inplace_set
+
+    all_tensor_arg_indices = [
         i for i in range(len(args)) if isinstance(args[i], torch.Tensor)
     ]
+    tensor_arg_indices = [i for i in all_tensor_arg_indices if i not in output_only]
+
     non_tensor_args: dict[int, object] = {
         i: args[i] for i in range(len(args)) if not isinstance(args[i], torch.Tensor)
     }
@@ -305,6 +328,7 @@ def _pallas_prepare_args(
     return (
         output_set,
         tensor_arg_indices,
+        all_tensor_arg_indices,
         non_tensor_args,
         n_tensor_inputs,
         arg_to_tensor_pos,
@@ -378,7 +402,8 @@ def _pallas_build_callable(
 
     call_aliases: dict[int, int] = {}
     for out_idx, orig_pos in enumerate(_output_indices):
-        call_aliases[arg_to_tensor_pos[orig_pos]] = out_idx
+        if orig_pos in arg_to_tensor_pos:
+            call_aliases[arg_to_tensor_pos[orig_pos]] = out_idx
 
     jax_callable = JaxCallable(
         name=kernel_name,
@@ -386,7 +411,11 @@ def _pallas_build_callable(
         trace_key=f"{kernel_name}_{id(pallas_kernel)}_{grid}{trace_key_suffix}",
         input_output_aliases=call_aliases,
     )
-    setattr(pallas_kernel, cache_attr, (grid, jax_callable, tensor_arg_indices))
+    setattr(
+        pallas_kernel,
+        cache_attr,
+        (grid, jax_callable, tensor_arg_indices, arg_to_tensor_pos),
+    )
     return jax_callable
 
 
@@ -395,6 +424,7 @@ def default_pallas_launcher(
     grid: tuple[int, ...],
     *args: object,
     _output_indices: list[int] | None = None,
+    _inplace_indices: list[int] | None = None,
     _block_spec_info: _BlockSpecInfo | None = None,
     **kwargs: object,
 ) -> None:
@@ -403,13 +433,15 @@ def default_pallas_launcher(
     Uses ``JaxCallable`` from ``torch_tpu`` to compile and run the Pallas
     kernel on TPU.  Output tensors are donated via ``input_output_aliases``
     so the kernel writes directly into their buffers (zero-copy).
+    Output-only tensors (not in ``_inplace_indices``) are excluded from
+    ``pallas_call`` inputs to save VMEM.
     """
     if _output_indices is None:
         _output_indices = []
 
     cache = getattr(pallas_kernel, "_pallas_cache", None)
     if cache is not None and cache[0] == grid:
-        _, jax_callable, tensor_arg_indices = cache
+        _, jax_callable, tensor_arg_indices, arg_to_tensor_pos = cache
     else:
         from jax.experimental import pallas as pl
         import jax.numpy as jnp
@@ -417,13 +449,14 @@ def default_pallas_launcher(
         (
             output_set,
             tensor_arg_indices,
+            all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
             outputs,
             inplace_positions,
             out_shapes,
-        ) = _pallas_prepare_args(args, _output_indices)
+        ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
 
         in_specs, out_specs = _pallas_build_block_specs(
             pl,
@@ -433,6 +466,7 @@ def default_pallas_launcher(
             tensor_arg_indices,
             _output_indices,
             _block_spec_info,
+            all_tensor_arg_indices,
         )
 
         reordered_kernel = _pallas_make_reordered_kernel(
@@ -451,6 +485,7 @@ def default_pallas_launcher(
         pallas_aliases = {
             arg_to_tensor_pos[orig_pos]: out_idx
             for out_idx, orig_pos in enumerate(_output_indices)
+            if orig_pos in arg_to_tensor_pos
         }
 
         pallas_call_kwargs: dict[str, object] = {
@@ -480,7 +515,15 @@ def default_pallas_launcher(
     input_tensors = [
         cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
     ]
-    jax_callable(*input_tensors)  # type: ignore[operator]
+    results = jax_callable(*input_tensors)  # type: ignore[operator]
+    # Copy output-only results back to their tensors
+    if results is not None:
+        if not isinstance(results, (tuple, list)):
+            results = (results,)
+        for out_idx, orig_pos in enumerate(_output_indices):
+            if orig_pos not in arg_to_tensor_pos:
+                out_tensor = cast("torch.Tensor", args[orig_pos])
+                out_tensor.copy_(results[out_idx])
 
 
 def default_pallas_pipeline_launcher(
@@ -488,6 +531,7 @@ def default_pallas_pipeline_launcher(
     grid: tuple[int, ...],
     *args: object,
     _output_indices: list[int] | None = None,
+    _inplace_indices: list[int] | None = None,
     _block_spec_info: _BlockSpecInfo | None = None,
     _scratch_shapes: list[tuple[tuple[int, ...], str]] | None = None,
     **kwargs: object,
@@ -506,7 +550,7 @@ def default_pallas_pipeline_launcher(
 
     cache = getattr(pallas_kernel, "_pallas_pipeline_cache", None)
     if cache is not None and cache[0] == grid:
-        _, jax_callable, tensor_arg_indices = cache
+        _, jax_callable, tensor_arg_indices, arg_to_tensor_pos = cache
     else:
         from jax.experimental import pallas as pl
         from jax.experimental.pallas import tpu as pltpu
@@ -515,13 +559,14 @@ def default_pallas_pipeline_launcher(
         (
             output_set,
             tensor_arg_indices,
+            all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
             outputs,
             inplace_positions,
             out_shapes,
-        ) = _pallas_prepare_args(args, _output_indices)
+        ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
 
         # Build scratch shapes for VMEM
         _jnp_dtype_map: dict[str, object] = {
@@ -572,6 +617,7 @@ def default_pallas_pipeline_launcher(
         pallas_aliases = {
             arg_to_tensor_pos[orig_pos]: out_idx
             for out_idx, orig_pos in enumerate(_output_indices)
+            if orig_pos in arg_to_tensor_pos
         }
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
@@ -606,7 +652,14 @@ def default_pallas_pipeline_launcher(
     input_tensors = [
         cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
     ]
-    jax_callable(*input_tensors)  # type: ignore[operator]
+    results = jax_callable(*input_tensors)  # type: ignore[operator]
+    if results is not None:
+        if not isinstance(results, (tuple, list)):
+            results = (results,)
+        for out_idx, orig_pos in enumerate(_output_indices):
+            if orig_pos not in arg_to_tensor_pos:
+                out_tensor = cast("torch.Tensor", args[orig_pos])
+                out_tensor.copy_(results[out_idx])
 
 
 def default_pallas_fori_launcher(
@@ -614,6 +667,7 @@ def default_pallas_fori_launcher(
     grid: tuple[int, ...],
     *args: object,
     _output_indices: list[int] | None = None,
+    _inplace_indices: list[int] | None = None,
     _block_spec_info: _BlockSpecInfo | None = None,
     _scratch_shapes: list[tuple[tuple[int, ...], str | None, str]] | None = None,
     **kwargs: object,
@@ -633,7 +687,7 @@ def default_pallas_fori_launcher(
 
     cache = getattr(pallas_kernel, "_pallas_fori_cache", None)
     if cache is not None and cache[0] == grid:
-        _, jax_callable, tensor_arg_indices = cache
+        _, jax_callable, tensor_arg_indices, arg_to_tensor_pos = cache
     else:
         from jax.experimental import pallas as pl
         from jax.experimental.pallas import tpu as pltpu
@@ -642,13 +696,14 @@ def default_pallas_fori_launcher(
         (
             output_set,
             tensor_arg_indices,
+            all_tensor_arg_indices,
             non_tensor_args,
             n_tensor_inputs,
             arg_to_tensor_pos,
             outputs,
             inplace_positions,
             out_shapes,
-        ) = _pallas_prepare_args(args, _output_indices)
+        ) = _pallas_prepare_args(args, _output_indices, _inplace_indices)
 
         # Build scratch shapes: VMEM buffers + DMA semaphores
         _jnp_dtype_map: dict[str, object] = {
@@ -695,6 +750,7 @@ def default_pallas_fori_launcher(
         pallas_aliases = {
             arg_to_tensor_pos[orig_pos]: out_idx
             for out_idx, orig_pos in enumerate(_output_indices)
+            if orig_pos in arg_to_tensor_pos
         }
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
@@ -729,7 +785,14 @@ def default_pallas_fori_launcher(
     input_tensors = [
         cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
     ]
-    jax_callable(*input_tensors)  # type: ignore[operator]
+    results = jax_callable(*input_tensors)  # type: ignore[operator]
+    if results is not None:
+        if not isinstance(results, (tuple, list)):
+            results = (results,)
+        for out_idx, orig_pos in enumerate(_output_indices):
+            if orig_pos not in arg_to_tensor_pos:
+                out_tensor = cast("torch.Tensor", args[orig_pos])
+                out_tensor.copy_(results[out_idx])
 
 
 def _torch_dtype_to_cutlass(dtype: torch.dtype) -> object:
