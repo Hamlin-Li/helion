@@ -2753,3 +2753,38 @@ class MetalBackend(Backend):
 
         dims = tuple(DeviceFunction.current().codegen.max_thread_block_dims)
         return [f"_block_dims=({dims[0]}, {dims[1]}, {dims[2]})"]
+
+    # --- MSL code generation ---
+
+    def post_process_function_def(
+        self, stmts: list[ast.stmt], device_fn: DeviceFunction
+    ) -> list[ast.stmt]:
+        """Post-process the standard codegen output into an MSL-returning function.
+
+        Extracts the body from the FunctionDef, creates an ``MslAstWalker``
+        to generate MSL, and replaces the function with a zero-arg function
+        that returns ``(msl_source, kernel_name)``.
+        """
+        import ast as _ast
+
+        from .ast_extension import create
+        from .ast_extension import create_arguments
+        from .ast_extension import statement_from_string
+        from .metal.msl_ast_walker import MslAstWalker
+
+        fn_def = next(s for s in stmts if isinstance(s, _ast.FunctionDef))
+
+        kernel_name = device_fn.name
+        walker = MslAstWalker(device_fn, fn_def.body)
+        msl_source = walker.generate()
+
+        fn_body = statement_from_string(f"return ({msl_source!r}, {kernel_name!r})")
+        msl_fn = create(
+            _ast.FunctionDef,
+            name=kernel_name,
+            args=create_arguments([]),
+            body=[fn_body],
+            decorator_list=[],
+            type_params=[],
+        )
+        return [msl_fn]

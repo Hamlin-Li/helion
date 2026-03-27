@@ -1012,7 +1012,7 @@ def default_metal_launcher(
     metal_kernel: object,
     grid: tuple[int, ...],
     *args: object,
-    _block_size: int = 256,
+    _block_dims: tuple[int, int, int] = (256, 1, 1),
     **kwargs: object,
 ) -> None:
     """Default launcher for Metal kernels on Apple MPS devices.
@@ -1021,7 +1021,9 @@ def default_metal_launcher(
     using the compiled library.  Caches the compiled library on the kernel
     object to avoid recompilation on subsequent calls.
 
-    Only 1D grids are currently supported.
+    Uses a 3D threadgroup dispatch model: ``_block_dims`` specifies the
+    threadgroup size as ``(x, y, z)``.  The grid specifies the number of
+    threadgroups per dimension.
     """
     kwargs.pop("num_warps", None)
     kwargs.pop("num_stages", None)
@@ -1029,10 +1031,6 @@ def default_metal_launcher(
         raise exc.BackendUnsupported(
             "metal", f"unexpected launcher kwargs: {sorted(kwargs)}"
         )
-
-    assert len(grid) == 1, (
-        f"Metal launcher only supports 1D grids, got {len(grid)}D: {grid}"
-    )
 
     msl_source, kernel_name = metal_kernel()  # type: ignore[operator]
     source_hash = hashlib.sha256(msl_source.encode()).digest()
@@ -1045,5 +1043,11 @@ def default_metal_launcher(
 
     tensor_args = [a for a in args if isinstance(a, torch.Tensor)]
     dispatch_fn = getattr(lib, kernel_name)
-    total_threads = grid[0] * _block_size
-    dispatch_fn(*tensor_args, threads=total_threads, group_size=_block_size)
+    bx, by, bz = _block_dims
+    # Pad grid to 3D
+    gx = grid[0] if len(grid) > 0 else 1
+    gy = grid[1] if len(grid) > 1 else 1
+    gz = grid[2] if len(grid) > 2 else 1
+    total_threads = (gx * bx, gy * by, gz * bz)
+    group_size = (bx, by, bz)
+    dispatch_fn(*tensor_args, threads=total_threads, group_size=group_size)
