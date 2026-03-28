@@ -284,6 +284,12 @@ class Backend(abc.ABC):
         """Generate a host-side next-power-of-2 expression."""
         raise exc.BackendUnsupported(self.name, "next_power_of_2")
 
+    def static_rdim_size(self, numel: int) -> int:
+        """Return the RDIM block size for a statically known reduction dimension."""
+        from torch._inductor.runtime.runtime_utils import next_power_of_2
+
+        return next_power_of_2(numel)
+
     def reduction_combine_expr(
         self,
         reduction_type: str,
@@ -1104,6 +1110,15 @@ class PallasBackend(Backend):
 
     def reduction_index_zero_expr(self, dtype: str) -> str:
         return f"jnp.zeros([0], dtype={dtype})"
+
+    def next_power_of_2_host_expr(self, expr: str) -> str:
+        # Pallas block refs already have the exact tensor dimension size,
+        # so RDIM_SIZE must match the actual dimension (no power-of-2 rounding).
+        # Rounding up would create index arrays larger than the block ref.
+        return expr
+
+    def static_rdim_size(self, numel: int) -> int:
+        return numel
 
     def adjust_block_size_constraints(
         self,

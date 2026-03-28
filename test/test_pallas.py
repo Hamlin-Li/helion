@@ -210,6 +210,24 @@ def pallas_attention(
     return out.view(q_in.size())
 
 
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_reduce_non_pow2(x: torch.Tensor) -> torch.Tensor:
+    """Log-sum-exp over a non-power-of-2 reduction dim.
+
+    Uses amax + sum which forces explicit index/mask generation on the
+    reduction dimension, exercising the RDIM_SIZE code path.
+    """
+    n, _m = x.size()
+    out = torch.zeros([n], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        max_val = torch.amax(row, dim=-1, keepdim=True)
+        out[tile_n] = max_val.squeeze(-1) + torch.log(
+            torch.sum(torch.exp(row - max_val), dim=-1)
+        )
+    return out
+
+
 @onlyBackends(["triton", "pallas"])
 @skipUnlessPallas("JAX/Pallas TPU not available")
 class TestPallas(TestCase):
@@ -444,6 +462,17 @@ class TestPallas(TestCase):
             query.float().cpu(), key.float().cpu(), val.float().cpu()
         ).to(device=DEVICE)
         torch.testing.assert_close(result, ref, rtol=1e-2, atol=1e-2)
+
+
+    def test_reduce_non_pow2(self) -> None:
+        """Reduction over non-power-of-2 dim should use exact size, not rounded."""
+        x = torch.randn(128, 1000, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(
+            pallas_reduce_non_pow2, (x,), block_size=128
+        )
+        expected = torch.logsumexp(x, dim=-1)
+        torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+        self.assertIn("_RDIM_SIZE_1 = 1000", code)
 
 
 if __name__ == "__main__":
