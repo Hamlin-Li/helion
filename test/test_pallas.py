@@ -169,6 +169,15 @@ def pallas_inner_loop_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="pallas", static_shapes=True)
+def pallas_int64_input(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    n = x.size(0)
+    out = torch.zeros([n], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(n):
+        out[tile] = x[tile] + idx[tile].to(x.dtype)
+    return out
+
+
 @onlyBackends(["triton", "pallas"])
 @skipUnlessPallas("JAX/Pallas TPU not available")
 class TestPallas(TestCase):
@@ -391,6 +400,15 @@ class TestPallas(TestCase):
         self.assertIn("pltpu.make_async_copy", code)
         self.assertNotIn("pltpu.emit_pipeline", code)
         torch.testing.assert_close(result, args[0] + args[1])
+
+
+    def test_int64_input(self) -> None:
+        """int64 tensors should be cast to int32 for Pallas without errors."""
+        x = torch.randn(128, device=DEVICE, dtype=torch.float32)
+        idx = torch.arange(128, device=DEVICE, dtype=torch.long)
+        code, result = code_and_output(pallas_int64_input, (x, idx), block_size=128)
+        expected = x + idx.float()
+        torch.testing.assert_close(result, expected)
 
 
 if __name__ == "__main__":

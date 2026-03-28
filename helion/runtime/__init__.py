@@ -477,9 +477,14 @@ def default_pallas_launcher(
             cache_attr="_pallas_cache",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
+    input_tensors = []
+    for i in tensor_arg_indices:
+        t = cast("torch.Tensor", args[i]).contiguous()
+        # TPU does not natively support int64; cast to int32 to avoid
+        # materialisation failures inside JaxCallable.
+        if t.dtype == torch.int64:
+            t = t.to(torch.int32)
+        input_tensors.append(t)
     jax_callable(*input_tensors)  # type: ignore[operator]
 
 
@@ -603,9 +608,14 @@ def default_pallas_pipeline_launcher(
             trace_key_suffix="_pipeline",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
+    input_tensors = []
+    for i in tensor_arg_indices:
+        t = cast("torch.Tensor", args[i]).contiguous()
+        # TPU does not natively support int64; cast to int32 to avoid
+        # materialisation failures inside JaxCallable.
+        if t.dtype == torch.int64:
+            t = t.to(torch.int32)
+        input_tensors.append(t)
     jax_callable(*input_tensors)  # type: ignore[operator]
 
 
@@ -726,9 +736,14 @@ def default_pallas_fori_launcher(
             trace_key_suffix="_fori",
         )
 
-    input_tensors = [
-        cast("torch.Tensor", args[i]).contiguous() for i in tensor_arg_indices
-    ]
+    input_tensors = []
+    for i in tensor_arg_indices:
+        t = cast("torch.Tensor", args[i]).contiguous()
+        # TPU does not natively support int64; cast to int32 to avoid
+        # materialisation failures inside JaxCallable.
+        if t.dtype == torch.int64:
+            t = t.to(torch.int32)
+        input_tensors.append(t)
     jax_callable(*input_tensors)  # type: ignore[operator]
 
 
