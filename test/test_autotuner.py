@@ -33,6 +33,7 @@ from helion._testing import assert_close_with_mismatch_tolerance
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
@@ -2000,6 +2001,774 @@ class TestAutotuner(RefEagerTestDisabled, TestCase):
         self.assertEqual(
             search._autotune_metrics.num_accuracy_failures, len(search.configs)
         )
+
+    @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
+    @skipIfTileIR("tileir backend will ignore `range_unroll_factors` hint")
+    @skipIfNotTriton("range loop hints are Triton-specific")
+    def test_normalize_caps_ima_configs(self):
+        """FiniteSearch with a bad config (high pipeline depth + unroll on
+        short reduction loops) should normalize the dangerous params so the
+        original bad config is effectively capped — no CUDA IMA crash."""
+
+        @helion.kernel(static_shapes=False)
+        def transposed_matmul_bwd(
+            d_out: torch.Tensor,
+            A: torch.Tensor,
+            B: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            Batch = A.size(0)
+            N = hl.specialize(B.size(0))
+            K = hl.specialize(B.size(1))
+            M = hl.specialize(A.size(2))
+            d_A = torch.empty(
+                (Batch, K, M), device=A.device, dtype=torch.bfloat16
+            )
+            d_B = torch.zeros((N, K), device=B.device, dtype=torch.float32)
+            for tile_b in hl.tile(Batch, block_size=1):
+                for tile_n, tile_k in hl.tile([N, K]):
+                    d_B_acc = hl.zeros([tile_n, tile_k], dtype=torch.float32)
+                    for tile_m in hl.tile(M):
+                        d_out_tile = d_out[tile_b.begin, tile_n, tile_m].to(
+                            torch.bfloat16
+                        )
+                        a_tile = A[tile_b.begin, tile_k, tile_m].to(
+                            torch.bfloat16
+                        )
+                        a_tile = a_tile.t()
+                        d_B_acc = torch.addmm(d_B_acc, d_out_tile, a_tile)
+                    hl.atomic_add(d_B, [tile_n, tile_k], d_B_acc)
+                for tile_m3, tile_k3 in hl.tile([M, K]):
+                    d_A_acc = hl.zeros([tile_m3, tile_k3], dtype=torch.float32)
+                    for tile_n3 in hl.tile(N):
+                        d_out_tile = d_out[tile_b.begin, tile_n3, tile_m3].to(
+                            torch.bfloat16
+                        )
+                        d_out_tile = d_out_tile.t()
+                        b_tile = B[tile_n3, tile_k3].to(torch.bfloat16)
+                        d_A_acc = torch.addmm(d_A_acc, d_out_tile, b_tile)
+                    d_A[tile_b.begin, tile_k3, tile_m3] = d_A_acc.to(
+                        d_A.dtype
+                    ).t()
+            d_B = d_B.to(torch.bfloat16)
+            return d_A, d_B
+
+        B_sz, K_sz, M_sz, N_sz = 256, 48, 128, 192
+        A = torch.randn(
+            B_sz, K_sz, M_sz, device=DEVICE, dtype=torch.float32
+        ) * 0.01
+        W = torch.randn(N_sz, K_sz, device=DEVICE, dtype=torch.float32) * 0.01
+        d_out = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.float32
+        ) * 0.01
+
+        good_config = helion.Config(
+            block_sizes=[64, 32, 64, 128, 64, 32],
+            indexing=["pointer"] * 7,
+            loop_orders=[[0, 1], [1, 0]],
+            num_stages=1,
+            num_warps=4,
+            range_num_stages=[0, 0, 0, 0, 0, 0, 0],
+            range_unroll_factors=[0, 0, 0, 0, 0, 0, 0],
+        )
+
+        # num_stages=7 + unroll on short loops would cause Triton to generate
+        # OOB memory accesses without pipeline depth capping.
+        bad_config = helion.Config(
+            block_sizes=[64, 32, 64, 128, 64, 32],
+            indexing=["pointer"] * 7,
+            loop_orders=[[0, 1], [1, 0]],
+            num_stages=7,
+            num_warps=16,
+            range_num_stages=[0, 3, 1, 0, 2, 3, 1],
+            range_unroll_factors=[0, 0, 0, 2, 0, 3, 4],
+        )
+
+        args = (d_out, A, W)
+        bound = transposed_matmul_bwd.bind(args)
+
+        # FiniteSearch with both configs should succeed (no IMA crash)
+        search = FiniteSearch(bound, args, configs=[good_config, bad_config])
+        winner = search.autotune()
+
+        # Verify correctness of the winning config
+        compiled = bound.compile_config(winner)
+        d_A, d_B = compiled(*args)
+        self.assertTrue(torch.isfinite(d_A).all())
+        self.assertTrue(torch.isfinite(d_B).all())
+
+    @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
+    @skipIfTileIR("tileir backend will ignore `range_unroll_factors` hint")
+    @skipIfNotTriton("range loop hints are Triton-specific")
+    def test_normalize_preserves_nondivisible_unroll(self):
+        """Normalization must NOT cap unroll factors that don't evenly divide
+        the trip count.  Triton handles non-divisible unroll natively via
+        remainder loops, so the divisibility requirement was over-aggressive."""
+
+        @helion.kernel(static_shapes=True)
+        def matmul(
+            x: torch.Tensor,
+            y: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            k2, n = y.size()
+            assert k == k2, f"size mismatch {k} != {k2}"
+            out = torch.empty(
+                [m, n],
+                dtype=torch.promote_types(x.dtype, y.dtype),
+                device=x.device,
+            )
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        # K=80, block_size=16 → trip_count=5 (prime, not divisible by 2 or 4)
+        a = torch.randn(128, 80, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(80, 128, device=DEVICE, dtype=torch.bfloat16)
+
+        config = helion.Config(
+            block_sizes=[64, 64, 16],
+            indexing="pointer",
+            pid_type="persistent_blocked",
+            loop_orders=[[1, 0]],
+            range_num_stages=[0, 0],
+            range_unroll_factors=[0, 4],
+            num_stages=1,
+        )
+
+        bound = matmul.bind((a, b))
+
+        # Normalize should NOT change unroll factor
+        config_copy = helion.Config(**config.config)
+        with bound.env:
+            bound.config_spec.normalize(config_copy)
+        self.assertEqual(
+            config_copy.config["range_unroll_factors"],
+            [0, 4],
+            "Non-divisible unroll factor was incorrectly capped",
+        )
+
+        # Verify the config produces correct results
+        compiled = bound.compile_config(config_copy)
+        result = compiled(a, b)
+        expected = torch.matmul(a.float(), b.float()).to(a.dtype)
+        torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
+
+    @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
+    @skipIfTileIR("tileir backend will ignore `range_unroll_factors` hint")
+    @skipIfNotTriton("range loop hints are Triton-specific")
+    def test_normalize_caps_ima_configs_with_d_sliced(self):
+        """FiniteSearch with the full transposed_matmul_bwd kernel
+        (d_sliced + d_remainder variant) and a per-range tensor_descriptor
+        indexing list.  Without normalization the BAD_CONFIG causes a CUDA
+        IMA crash; with normalization the dangerous params get clamped."""
+        from typing import Optional
+
+        @helion.kernel(static_shapes=False)
+        def transposed_matmul_bwd(
+            d_out: torch.Tensor,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            bias: Optional[torch.Tensor] = None,
+            transpose_A: hl.constexpr = False,
+            transpose_C: hl.constexpr = False,
+            d_sliced: Optional[torch.Tensor] = None,
+            d_remainder: Optional[torch.Tensor] = None,
+            slice_size: Optional[int] = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+            Batch = A.size(0)
+            N = hl.specialize(B.size(0))
+            K = hl.specialize(B.size(1))
+
+            if transpose_A:
+                M = hl.specialize(A.size(2))
+                d_A = torch.empty(
+                    (Batch, K, M), device=A.device, dtype=torch.bfloat16
+                )
+            else:
+                M = hl.specialize(A.size(1))
+                d_A = torch.empty(
+                    (Batch, M, K), device=A.device, dtype=torch.bfloat16
+                )
+
+            d_B = torch.empty(
+                (Batch, N, K), device=B.device, dtype=torch.bfloat16
+            )
+
+            if bias is not None:
+                d_bias = torch.empty(
+                    (Batch, N), device=B.device, dtype=torch.bfloat16
+                )
+
+            for tile_b in hl.tile(Batch, block_size=1):
+                for tile_n, tile_k in hl.tile([N, K]):
+                    d_B_acc = hl.zeros([tile_n, tile_k], dtype=torch.float32)
+                    if bias is not None:
+                        d_bias_acc = hl.zeros([tile_n], dtype=torch.float32)
+
+                    for tile_m in hl.tile(M):
+                        if transpose_C:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_n, tile_m
+                            ].to(torch.bfloat16)
+                        else:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_m, tile_n
+                            ].to(torch.bfloat16)
+                            d_out_tile = d_out_tile.t()
+
+                        if d_sliced is not None and slice_size:
+                            if transpose_C:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_n, tile_m],
+                                    extra_mask=(tile_n.index < slice_size)[
+                                        :, None
+                                    ],
+                                )
+                            else:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_m, tile_n],
+                                    extra_mask=(tile_n.index < slice_size)[
+                                        None, :
+                                    ],
+                                )
+                                d_sliced_tile = d_sliced_tile.t()
+                            d_out_tile = d_out_tile + d_sliced_tile.to(
+                                torch.bfloat16
+                            )
+
+                        if d_remainder is not None and slice_size:
+                            remainder_idx = torch.clamp(
+                                tile_n.index - slice_size, min=0
+                            )
+                            if transpose_C:
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, remainder_idx, tile_m],
+                                    extra_mask=(tile_n.index >= slice_size)[
+                                        :, None
+                                    ],
+                                )
+                            else:
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, tile_m, remainder_idx],
+                                    extra_mask=(tile_n.index >= slice_size)[
+                                        None, :
+                                    ],
+                                )
+                                d_remainder_tile = d_remainder_tile.t()
+                            d_out_tile = d_out_tile + d_remainder_tile.to(
+                                torch.bfloat16
+                            )
+
+                        if transpose_A:
+                            a_tile = A[tile_b.begin, tile_k, tile_m].to(
+                                torch.bfloat16
+                            )
+                            a_tile = a_tile.t()
+                        else:
+                            a_tile = A[tile_b.begin, tile_m, tile_k].to(
+                                torch.bfloat16
+                            )
+
+                        d_B_acc = torch.addmm(d_B_acc, d_out_tile, a_tile)
+
+                        if bias is not None:
+                            d_bias_acc = d_bias_acc + torch.sum(
+                                d_out_tile, dim=1
+                            )
+
+                    d_B[tile_b.begin, tile_n, tile_k] = d_B_acc.to(d_B.dtype)
+                    if bias is not None:
+                        d_bias[tile_b.begin, tile_n] = d_bias_acc.to(
+                            d_bias.dtype
+                        )
+
+                for tile_m3, tile_k3 in hl.tile([M, K]):
+                    d_A_acc = hl.zeros(
+                        [tile_m3, tile_k3], dtype=torch.float32
+                    )
+
+                    for tile_n3 in hl.tile(N):
+                        if transpose_C:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_n3, tile_m3
+                            ].to(torch.bfloat16)
+                            if d_sliced is not None and slice_size:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_n3, tile_m3],
+                                    extra_mask=(tile_n3.index < slice_size)[
+                                        :, None
+                                    ],
+                                )
+                                d_out_tile = d_out_tile + d_sliced_tile.to(
+                                    torch.bfloat16
+                                )
+                            if d_remainder is not None and slice_size:
+                                remainder_idx = torch.clamp(
+                                    tile_n3.index - slice_size, min=0
+                                )
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, remainder_idx, tile_m3],
+                                    extra_mask=(tile_n3.index >= slice_size)[
+                                        :, None
+                                    ],
+                                )
+                                d_out_tile = d_out_tile + d_remainder_tile.to(
+                                    torch.bfloat16
+                                )
+                            d_out_tile = d_out_tile.t()
+                        else:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_m3, tile_n3
+                            ].to(torch.bfloat16)
+                            if d_sliced is not None and slice_size:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_m3, tile_n3],
+                                    extra_mask=(tile_n3.index < slice_size)[
+                                        None, :
+                                    ],
+                                )
+                                d_out_tile = d_out_tile + d_sliced_tile.to(
+                                    torch.bfloat16
+                                )
+                            if d_remainder is not None and slice_size:
+                                remainder_idx = torch.clamp(
+                                    tile_n3.index - slice_size, min=0
+                                )
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, tile_m3, remainder_idx],
+                                    extra_mask=(tile_n3.index >= slice_size)[
+                                        None, :
+                                    ],
+                                )
+                                d_out_tile = d_out_tile + d_remainder_tile.to(
+                                    torch.bfloat16
+                                )
+
+                        b_tile = B[tile_n3, tile_k3].to(torch.bfloat16)
+                        d_A_acc = torch.addmm(d_A_acc, d_out_tile, b_tile)
+
+                    if transpose_A:
+                        d_A[tile_b.begin, tile_k3, tile_m3] = d_A_acc.to(
+                            d_A.dtype
+                        ).t()
+                    else:
+                        d_A[tile_b.begin, tile_m3, tile_k3] = d_A_acc.to(
+                            d_A.dtype
+                        )
+
+            d_B = d_B.sum(dim=0)
+
+            if bias is not None:
+                d_bias = d_bias.sum(dim=0)
+            else:
+                d_bias = None
+
+            return d_A, d_B, d_bias
+
+        B_sz, K_sz, M_sz, N_sz, SLICE_SIZE = 8, 48, 128, 192, 96
+
+        torch.manual_seed(42)
+        A = torch.randn(B_sz, K_sz, M_sz, device=DEVICE, dtype=torch.float32)
+        W = torch.randn(N_sz, K_sz, device=DEVICE, dtype=torch.float32)
+        d_out = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+        d_sliced = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+        d_remainder = torch.randn(
+            B_sz, N_sz - SLICE_SIZE, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+
+        good_config = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing="pointer",
+            num_stages=1,
+            num_warps=4,
+            pid_type="flat",
+        )
+
+        bad_config = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing=[
+                "pointer",  # 0: d_out load (d_B loop)
+                "pointer",  # 1: d_sliced load (d_B loop)
+                "pointer",  # 2: d_remainder load (d_B loop)
+                "pointer",  # 3: A load (d_B loop)
+                "pointer",  # 4: d_B store
+                "pointer",  # 5: d_out load (d_A loop)
+                "pointer",  # 6: d_sliced load (d_A loop)
+                "pointer",  # 7: d_remainder load (d_A loop)
+                "pointer",  # 8: B load (d_A loop)
+                "pointer",  # 9: d_A store
+            ],
+            num_stages=1,
+            num_warps=4,
+            pid_type="flat",
+            range_num_stages=[0, 1, 0, 0, 2, 0, 0],
+            range_unroll_factors=[0, 2, 0, 0, 0, 0, 2],
+        )
+
+        args = (
+            d_out,
+            A,
+            W,
+            None,  # bias
+            True,  # transpose_A
+            True,  # transpose_C
+            d_sliced,
+            d_remainder,
+            SLICE_SIZE,
+        )
+        bound = transposed_matmul_bwd.bind(args)
+
+        search = FiniteSearch(
+            bound, args, configs=[good_config, bad_config]
+        )
+        winner = search.autotune()
+
+        compiled = bound.compile_config(winner)
+        d_A, d_B, d_bias = compiled(*args)
+        self.assertTrue(torch.isfinite(d_A).all())
+        self.assertTrue(torch.isfinite(d_B).all())
+        self.assertIsNone(d_bias)
+
+    @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
+    @skipIfTileIR("tileir backend will ignore `range_unroll_factors` hint")
+    @skipIfNotTriton("range loop hints are Triton-specific")
+    def test_normalize_caps_explicit_num_stages_1(self):
+        """Explicitly passing range_num_stages=1 (vs omitting it) on an
+        outer loop with nested conditional loads triggers a Triton compiler
+        bug that causes CUDA IMA.  Normalization should strip the
+        range_num_stages=1 hint (equivalent to the default) to avoid
+        entering Triton's pipelining code path."""
+        from typing import Optional
+
+        @helion.kernel(static_shapes=False)
+        def transposed_matmul_bwd(
+            d_out: torch.Tensor,
+            A: torch.Tensor,
+            B: torch.Tensor,
+            bias: Optional[torch.Tensor] = None,
+            transpose_A: hl.constexpr = False,
+            transpose_C: hl.constexpr = False,
+            d_sliced: Optional[torch.Tensor] = None,
+            d_remainder: Optional[torch.Tensor] = None,
+            slice_size: Optional[int] = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+            Batch = A.size(0)
+            N = hl.specialize(B.size(0))
+            K = hl.specialize(B.size(1))
+            if transpose_A:
+                M = hl.specialize(A.size(2))
+                d_A = torch.empty(
+                    (Batch, K, M), device=A.device, dtype=torch.bfloat16
+                )
+            else:
+                M = hl.specialize(A.size(1))
+                d_A = torch.empty(
+                    (Batch, M, K), device=A.device, dtype=torch.bfloat16
+                )
+            d_B = torch.empty(
+                (Batch, N, K), device=B.device, dtype=torch.bfloat16
+            )
+            if bias is not None:
+                d_bias = torch.empty(
+                    (Batch, N), device=B.device, dtype=torch.bfloat16
+                )
+            for tile_b in hl.tile(Batch, block_size=1):
+                for tile_n, tile_k in hl.tile([N, K]):
+                    d_B_acc = hl.zeros(
+                        [tile_n, tile_k], dtype=torch.float32
+                    )
+                    for tile_m in hl.tile(M):
+                        if transpose_C:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_n, tile_m
+                            ].to(torch.bfloat16)
+                        if d_sliced is not None and slice_size:
+                            if transpose_C:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_n, tile_m],
+                                    extra_mask=(tile_n.index < slice_size)[
+                                        :, None
+                                    ],
+                                )
+                            d_out_tile = d_out_tile + d_sliced_tile.to(
+                                torch.bfloat16
+                            )
+                        if d_remainder is not None and slice_size:
+                            remainder_idx = torch.clamp(
+                                tile_n.index - slice_size, min=0
+                            )
+                            if transpose_C:
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, remainder_idx, tile_m],
+                                    extra_mask=(tile_n.index >= slice_size)[
+                                        :, None
+                                    ],
+                                )
+                            d_out_tile = d_out_tile + d_remainder_tile.to(
+                                torch.bfloat16
+                            )
+                        if transpose_A:
+                            a_tile = A[tile_b.begin, tile_k, tile_m].to(
+                                torch.bfloat16
+                            )
+                            a_tile = a_tile.t()
+                        d_B_acc = torch.addmm(
+                            d_B_acc, d_out_tile, a_tile
+                        )
+                    d_B[tile_b.begin, tile_n, tile_k] = d_B_acc.to(
+                        d_B.dtype
+                    )
+                for tile_m3, tile_k3 in hl.tile([M, K]):
+                    d_A_acc = hl.zeros(
+                        [tile_m3, tile_k3], dtype=torch.float32
+                    )
+                    for tile_n3 in hl.tile(N):
+                        if transpose_C:
+                            d_out_tile = d_out[
+                                tile_b.begin, tile_n3, tile_m3
+                            ].to(torch.bfloat16)
+                            if d_sliced is not None and slice_size:
+                                d_sliced_tile = hl.load(
+                                    d_sliced,
+                                    [tile_b.begin, tile_n3, tile_m3],
+                                    extra_mask=(
+                                        tile_n3.index < slice_size
+                                    )[:, None],
+                                )
+                                d_out_tile = (
+                                    d_out_tile
+                                    + d_sliced_tile.to(torch.bfloat16)
+                                )
+                            if d_remainder is not None and slice_size:
+                                remainder_idx = torch.clamp(
+                                    tile_n3.index - slice_size, min=0
+                                )
+                                d_remainder_tile = hl.load(
+                                    d_remainder,
+                                    [tile_b.begin, remainder_idx, tile_m3],
+                                    extra_mask=(
+                                        tile_n3.index >= slice_size
+                                    )[:, None],
+                                )
+                                d_out_tile = (
+                                    d_out_tile
+                                    + d_remainder_tile.to(torch.bfloat16)
+                                )
+                            d_out_tile = d_out_tile.t()
+                        b_tile = B[tile_n3, tile_k3].to(torch.bfloat16)
+                        d_A_acc = torch.addmm(
+                            d_A_acc, d_out_tile, b_tile
+                        )
+                    if transpose_A:
+                        d_A[tile_b.begin, tile_k3, tile_m3] = d_A_acc.to(
+                            d_A.dtype
+                        ).t()
+            d_B = d_B.sum(dim=0)
+            if bias is not None:
+                d_bias = d_bias.sum(dim=0)
+            else:
+                d_bias = None
+            return d_A, d_B, d_bias
+
+        B_sz, K_sz, M_sz, N_sz, SLICE_SIZE = 8, 48, 128, 192, 96
+
+        torch.manual_seed(42)
+        A = torch.randn(
+            B_sz, K_sz, M_sz, device=DEVICE, dtype=torch.float32
+        )
+        W = torch.randn(N_sz, K_sz, device=DEVICE, dtype=torch.float32)
+        d_out = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+        d_sliced = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+        d_remainder = torch.randn(
+            B_sz, N_sz - SLICE_SIZE, M_sz, device=DEVICE, dtype=torch.bfloat16
+        )
+
+        # Safe config: block sizes divide all problem dimensions evenly
+        good_config = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing="pointer",
+            num_stages=1,
+            num_warps=4,
+            pid_type="flat",
+        )
+
+        # Bad config 1: block_k=64 exceeds K=48, causing OOB tile
+        # accesses that lead to CUDA IMA with this kernel.
+        bad_config_oversized_k = helion.Config(
+            block_sizes=[64, 64, 64, 64, 32, 64],
+            indexing="pointer",
+            num_stages=1,
+            num_warps=4,
+            pid_type="flat",
+        )
+
+        # Bad config 2: range_num_stages[1]=1 is semantically the same
+        # as 0 (no pipelining), but explicitly passing num_stages=1 to
+        # tl.range triggers a Triton codegen bug on outer loops with
+        # nested conditional loads (d_sliced/d_remainder with extra_mask
+        # and clamped indices).  Path 5 strips it.
+        bad_config_rns1 = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing="pointer",
+            num_stages=1,
+            num_warps=4,
+            pid_type="flat",
+            range_num_stages=[0, 1, 0, 0, 0, 0, 0],
+        )
+
+        args = (
+            d_out,
+            A,
+            W,
+            None,  # bias
+            True,  # transpose_A
+            True,  # transpose_C
+            d_sliced,
+            d_remainder,
+            SLICE_SIZE,
+        )
+        bound = transposed_matmul_bwd.bind(args)
+
+        search = FiniteSearch(
+            bound,
+            args,
+            configs=[
+                good_config,
+                bad_config_oversized_k,
+                bad_config_rns1,
+            ],
+        )
+        winner = search.autotune()
+
+        compiled = bound.compile_config(winner)
+        d_A, d_B, d_bias = compiled(*args)
+        self.assertTrue(torch.isfinite(d_A).all())
+        self.assertTrue(torch.isfinite(d_B).all())
+        self.assertIsNone(d_bias)
+
+    @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
+    @skipIfTileIR("tileir backend will ignore `range_unroll_factors` hint")
+    @skipIfNotTriton("range loop hints are Triton-specific")
+    def test_normalize_caps_global_num_stages_bwd(self):
+        """Global num_stages >= 2 with large block sizes on a multi-loop
+        BWD kernel (K=48, M=64, N=96) causes silent numerical corruption
+        (NaN/Inf output).  The bad config passes through normalization
+        with num_stages preserved because _normalize_range_unroll_and_pipeline
+        only caps pipeline depth when range_unroll_factors > 1.
+        Normalization should also cap global num_stages for short trip
+        counts."""
+
+        @helion.kernel(static_shapes=False)
+        def transposed_matmul_bwd(
+            d_out: torch.Tensor,
+            A: torch.Tensor,
+            B: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            Batch = A.size(0)
+            N = hl.specialize(B.size(0))
+            K = hl.specialize(B.size(1))
+            M = hl.specialize(A.size(2))
+            d_A = torch.empty(
+                (Batch, K, M), device=A.device, dtype=torch.bfloat16
+            )
+            d_B = torch.zeros((N, K), device=B.device, dtype=torch.float32)
+            for tile_b in hl.tile(Batch, block_size=1):
+                for tile_n, tile_k in hl.tile([N, K]):
+                    d_B_acc = hl.zeros(
+                        [tile_n, tile_k], dtype=torch.float32
+                    )
+                    for tile_m in hl.tile(M):
+                        d_out_tile = d_out[
+                            tile_b.begin, tile_n, tile_m
+                        ].to(torch.bfloat16)
+                        a_tile = A[tile_b.begin, tile_k, tile_m].to(
+                            torch.bfloat16
+                        )
+                        a_tile = a_tile.t()
+                        d_B_acc = torch.addmm(
+                            d_B_acc, d_out_tile, a_tile
+                        )
+                    hl.atomic_add(d_B, [tile_n, tile_k], d_B_acc)
+                for tile_m3, tile_k3 in hl.tile([M, K]):
+                    d_A_acc = hl.zeros(
+                        [tile_m3, tile_k3], dtype=torch.float32
+                    )
+                    for tile_n3 in hl.tile(N):
+                        d_out_tile = d_out[
+                            tile_b.begin, tile_n3, tile_m3
+                        ].to(torch.bfloat16)
+                        d_out_tile = d_out_tile.t()
+                        b_tile = B[tile_n3, tile_k3].to(torch.bfloat16)
+                        d_A_acc = torch.addmm(
+                            d_A_acc, d_out_tile, b_tile
+                        )
+                    d_A[tile_b.begin, tile_k3, tile_m3] = d_A_acc.to(
+                        d_A.dtype
+                    ).t()
+            d_B = d_B.to(torch.bfloat16)
+            return d_A, d_B
+
+        B_sz, K_sz, M_sz, N_sz = 8, 48, 64, 96
+        A = torch.randn(
+            B_sz, K_sz, M_sz, device=DEVICE, dtype=torch.float32
+        ) * 0.01
+        W = torch.randn(N_sz, K_sz, device=DEVICE, dtype=torch.float32) * 0.01
+        d_out = torch.randn(
+            B_sz, N_sz, M_sz, device=DEVICE, dtype=torch.float32
+        ) * 0.01
+
+        good_config = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing="pointer",
+            num_stages=1,
+            num_warps=4,
+        )
+
+        # num_stages=3 exceeds the minimum trip count across range
+        # loops (M=64/block_m=32 → trip=2).  Without Path 4
+        # normalization, Triton's pipeliner generates OOB prefetches
+        # that produce NaN/Inf output or CUDA IMA.
+        # Path 4 caps global num_stages to max(1, min_trip-1) = 1.
+        bad_config = helion.Config(
+            block_sizes=[32, 16, 32, 32, 16, 32],
+            indexing="pointer",
+            num_stages=3,
+            num_warps=4,
+        )
+
+        args = (d_out, A, W)
+        bound = transposed_matmul_bwd.bind(args)
+
+        search = FiniteSearch(
+            bound, args, configs=[good_config, bad_config]
+        )
+        winner = search.autotune()
+
+        compiled = bound.compile_config(winner)
+        d_A, d_B = compiled(*args)
+        self.assertTrue(torch.isfinite(d_A).all())
+        self.assertTrue(torch.isfinite(d_B).all())
 
 
 @onlyBackends(["triton"])
