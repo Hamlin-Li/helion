@@ -1122,14 +1122,11 @@ class PallasBackend(Backend):
         - 2D+: lane dim (last) must be a multiple of 128
         - 2D+: sublane dim (second-to-last) must be a multiple of 8
 
-        When the tensor dimension is statically known to be smaller than
-        the alignment, full-dimension access is always valid per TPU
-        rules, so we cap the minimum to the dimension size.  For dynamic
-        sizes we keep the full alignment requirement since the actual
-        runtime size may be larger than the hint.
+        These constraints always enforce alignment unconditionally.
+        For small tensor dimensions Pallas zero-pads loads and masks
+        writes.  Broadcast dims (size 1) are handled separately in
+        ``_compute_block_spec_info``.
         """
-        from torch._inductor.runtime.runtime_utils import next_power_of_2
-
         from ..autotuner.config_spec import BlockSizeSpec
         from .compile_environment import BlockSizeInfo
 
@@ -1145,11 +1142,7 @@ class PallasBackend(Backend):
         # tensors (0 = lane, 1 = sublane, 2+ = batch/outer).
         min_dim_from_lane: dict[int, int] = {}
         min_tensor_ndim: dict[int, int] = {}
-        block_info_by_id: dict[int, BlockSizeInfo] = {}
         if block_sizes is not None and kernel_tensor_sizes is not None:
-            for info in block_sizes:
-                if isinstance(info, BlockSizeInfo):
-                    block_info_by_id[info.block_id] = info
             for shape in kernel_tensor_sizes:
                 tensor_ndim = len(shape)
                 for d, dim_expr in enumerate(shape):
@@ -1178,27 +1171,14 @@ class PallasBackend(Backend):
                 continue
             bid = spec.block_ids[0]
             dist_from_lane = min_dim_from_lane.get(bid, ndim - 1 - i)
-            info = block_info_by_id.get(bid)
-            # For statically known small dims, full-dimension access is
-            # valid; cap alignment to avoid over-constraining.
-            static_dim_size = (
-                next_power_of_2(max(info.size, 1))
-                if info is not None and isinstance(info.size, int)
-                else None
-            )
             is_lane = dist_from_lane == 0
             is_sublane = dist_from_lane == 1
             if is_lane:
                 tndim = min_tensor_ndim.get(bid, ndim)
                 alignment = lane_alignment_1d if tndim <= 1 else LANE_ALIGNMENT
-                if static_dim_size is not None:
-                    alignment = min(alignment, static_dim_size)
                 spec.update_min(alignment)
             elif is_sublane:
-                alignment = SUBLANE_ALIGNMENT
-                if static_dim_size is not None:
-                    alignment = min(alignment, static_dim_size)
-                spec.update_min(alignment)
+                spec.update_min(SUBLANE_ALIGNMENT)
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..autotuner.config_fragment import EnumFragment
@@ -1339,6 +1319,10 @@ class PallasBackend(Backend):
                             tiling_1d = 128 * (32 // bitwidth)
                             if bs != dim_size and bs % tiling_1d != 0:
                                 return None
+                        # Cap broadcast dims (size 1) so the ref
+                        # keeps broadcast semantics with scratch.
+                        if isinstance(dim_size, int) and dim_size == 1 and bs > 1:
+                            bs = 1
                         block_shape.append(bs)
                         # When the block covers the entire tensor
                         # dimension there is only one tile, so the grid
